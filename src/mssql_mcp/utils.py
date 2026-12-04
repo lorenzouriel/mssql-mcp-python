@@ -86,7 +86,7 @@ def format_json(headers: List[str], rows: List[Tuple[Any, ...]]) -> str:
     Returns:
         JSON string with array of objects
     """
-    return json.dumps(rows_to_dicts(headers, rows), indent=2, default=str)
+    return json.dumps(rows_to_dicts(headers, rows), indent=2, default=str, ensure_ascii=False)
 
 
 def format_csv(headers: List[str], rows: List[Tuple[Any, ...]]) -> str:
