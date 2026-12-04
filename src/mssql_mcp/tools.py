@@ -279,7 +279,7 @@ async def execute_sql(
                     envelope["offset"] = offset
                 if capped:
                     envelope["max_rows_capped_at"] = cap
-                return _json.dumps(envelope, indent=2, default=str)
+                return _json.dumps(envelope, indent=2, default=str, ensure_ascii=False)
 
             # Human-readable formats: render, then append a summary line that
             # flags truncation explicitly so it is never silent.
