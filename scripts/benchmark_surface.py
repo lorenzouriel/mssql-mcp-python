@@ -21,8 +21,7 @@ import asyncio
 import json
 import sys
 
-from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp import Client
 
 
 def _count_tokens(text: str):
@@ -40,21 +39,21 @@ async def _surface(base_url: str, mode: str):
     """Return (instructions, tools_payload) for one surface."""
     sep = "&" if "?" in base_url else "?"
     url = f"{base_url}{sep}mode={mode}"
-    async with streamablehttp_client(url) as (r, w, _):
-        async with ClientSession(r, w) as s:
-            init = await s.initialize()
-            instructions = init.instructions or ""
-            tools = (await s.list_tools()).tools
-            # What a client serialises into the model context per turn.
-            payload = [
-                {
-                    "name": t.name,
-                    "description": t.description or "",
-                    "input_schema": t.inputSchema,
-                }
-                for t in tools
-            ]
-            return instructions, payload
+    # The default mode="auto" speaks 2026-07-28 to a current server and falls
+    # back to the initialize handshake on an older one; the tool list is the same.
+    async with Client(url) as client:
+        instructions = client.instructions or ""
+        tools = (await client.list_tools()).tools
+        # What a client serialises into the model context per turn.
+        payload = [
+            {
+                "name": t.name,
+                "description": t.description or "",
+                "input_schema": t.input_schema,
+            }
+            for t in tools
+        ]
+        return instructions, payload
 
 
 async def main():

@@ -34,7 +34,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "mcp>=1.28,<2",  # 2.0 removed mcp.server.fastmcp (used by this server)
+    "mcp>=2.3,<3",  # MCPServer API; serves protocol 2026-07-28 and the session-based revisions
     "pyodbc>=4.0.35",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
@@ -108,4 +108,5 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-v --cov=src/mssql_mcp --cov-report=term-missing"

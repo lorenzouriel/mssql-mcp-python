@@ -9,12 +9,11 @@ import asyncio
 import logging
 from typing import Optional
 
-from mcp.server.fastmcp import FastMCP
-
+from . import __version__
 from .config import settings, validate_settings
 from .logging_config import setup_logging, get_logger
 from .health import health_check, readiness_check, get_server_info, get_metrics_endpoint
-from .tools import mcp as tools_mcp
+from .tools import mcp as tools_mcp, get_transport_security
 
 logger = get_logger(__name__)
 
@@ -31,7 +30,7 @@ class MSSQLMCPServer:
         # Setup logging first
         setup_logging()
 
-        self.logger.info("Starting MSSQL MCP Server v0.1.0")
+        self.logger.info("Starting MSSQL MCP Server v%s", __version__)
 
         # Validate configuration
         is_valid, error = validate_settings()
@@ -62,7 +61,6 @@ class MSSQLMCPServer:
         """Run server with stdio transport."""
         self.logger.info("Starting MCP server with stdio transport")
 
-        # The tools_mcp from tools.py is a FastMCP instance
         # Use run_stdio_async() since we're already in an async context
         await tools_mcp.run_stdio_async()
 
@@ -78,11 +76,7 @@ class MSSQLMCPServer:
             from starlette.responses import Response, JSONResponse
             from starlette.requests import Request
 
-            # Configure FastMCP with the desired host and port
-            tools_mcp.settings.host = settings.HTTP_BIND_HOST
-            tools_mcp.settings.port = settings.HTTP_BIND_PORT
-
-            # Register custom health and metrics endpoints on the FastMCP app
+            # Register custom health and metrics endpoints on the MCP app
             # These will be available alongside the MCP protocol endpoint
             @tools_mcp.custom_route("/health", methods=["GET"])
             async def health_endpoint(request: Request) -> Response:
@@ -109,10 +103,15 @@ class MSSQLMCPServer:
                 metrics_text = await get_metrics_endpoint()
                 return Response(metrics_text, media_type="text/plain")
 
-            # Use FastMCP's built-in HTTP transport runner
-            # This starts uvicorn with the Starlette app
-            # MCP protocol is available at http://host:port/mcp
-            await tools_mcp.run_streamable_http_async()
+            # Built-in streamable-HTTP runner (uvicorn + Starlette), MCP endpoint at
+            # http://host:port/mcp. It serves both protocol eras on that one URL:
+            # session-based clients (initialize handshake, up to 2025-11-25) and
+            # stateless 2026-07-28 clients; each client's request picks the version.
+            await tools_mcp.run_streamable_http_async(
+                host=settings.HTTP_BIND_HOST,
+                port=settings.HTTP_BIND_PORT,
+                transport_security=get_transport_security(),
+            )
 
         except ImportError as e:
             self.logger.error("Required dependencies not installed: %s", e)
