@@ -101,7 +101,6 @@ def set_server_ready(ready: bool):
 
 def get_metrics_text() -> str:
     """Get Prometheus metrics in text format."""
-    from prometheus_client.exposition import REGISTRY as default_registry
     from prometheus_client import generate_latest
     return generate_latest(REGISTRY).decode("utf-8")
 

@@ -10,7 +10,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import List, Tuple, Iterator, Optional, Any, Dict
+from typing import List, Tuple, Optional, Any, Dict
 import pyodbc
 
 from .config import settings

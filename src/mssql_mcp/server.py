@@ -6,8 +6,6 @@ and lifecycle management.
 """
 
 import asyncio
-import logging
-from typing import Optional
 
 from . import __version__
 from .config import settings, validate_settings
