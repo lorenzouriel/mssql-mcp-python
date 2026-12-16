@@ -7,18 +7,27 @@ Each tool validates input, applies policies, executes DB queries, and returns re
 
 import base64
 import logging
-import time
-from typing import Optional, Any
+from typing import Optional
 
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.caching import CacheHint
+from mcp.server.mcpserver import MCPServer, Context
 from mcp.server.transport_security import TransportSecuritySettings
 
+from . import __version__
 from .config import settings
 
-from .db import execute_query, execute_schema_query, get_database_info as fetch_database_info, check_connection, DatabaseError, request_credentials
-from .policy import validate_with_audit, QueryMode, get_query_mode, explain_policy
+from .db import execute_query, execute_schema_query, get_database_info as fetch_database_info, check_connection, request_credentials
+from .policy import validate_with_audit, explain_policy
 from .metrics import MetricsContext, record_query_blocked
-from .utils import format_table, format_json, result_summary
+from .utils import (
+    escape_sql_identifier,
+    escape_sql_string,
+    format_csv,
+    format_json,
+    format_table,
+    result_summary,
+    rows_to_dicts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +72,9 @@ def _creds_from_ctx(ctx: Optional[Context]) -> dict:
     if ctx is None:
         return {}
     try:
-        request = ctx.request_context.request
+        headers = ctx.headers  # None on stdio
     except Exception:
         return {}
-    headers = getattr(request, "headers", None)
     if not headers:
         return {}
 
@@ -82,15 +90,26 @@ def _creds_from_ctx(ctx: Optional[Context]) -> dict:
         creds["trusted"] = trusted_raw.strip().lower() in ("1", "true", "yes", "on")
     return creds
 
-def _get_transport_security():
-    """Configure transport security based on ALLOWED_HOST setting."""
-    allowed_hosts = ["localhost:*", "127.0.0.1:*"]
-    allowed_origins = ["http://localhost:*", "http://127.0.0.1:*"]
-    
+def get_transport_security() -> TransportSecuritySettings:
+    """DNS-rebinding protection (Host and Origin checks) for the HTTP transport.
+
+    Loopback is always allowed; ALLOWED_HOST adds one public name. Requests
+    without an Origin header (non-browser MCP clients) pass; a browser Origin
+    must match the list, otherwise the request is refused with 403.
+    """
+    allowed_hosts = ["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*"]
+    allowed_origins = [
+        "http://localhost", "http://localhost:*",
+        "http://127.0.0.1", "http://127.0.0.1:*",
+    ]
+
     if settings.ALLOWED_HOST:
-        allowed_hosts.append(f"{settings.ALLOWED_HOST}:*")
-        allowed_origins.append(f"http://{settings.ALLOWED_HOST}:*")
-    
+        host = settings.ALLOWED_HOST
+        allowed_hosts += [host, f"{host}:*"]
+        # Behind a TLS-terminating proxy the browser origin is https://.
+        for scheme in ("http", "https"):
+            allowed_origins += [f"{scheme}://{host}", f"{scheme}://{host}:*"]
+
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=allowed_hosts,
@@ -146,38 +165,49 @@ Full surface — to find what you need efficiently:
 LEAN_TOOL_NAMES = {"execute_sql"}
 
 
-class ModeFastMCP(FastMCP):
-    """FastMCP that presents a lean or full tool surface per connection.
+def _request_is_lean(ctx) -> bool:
+    """Whether this request asked for the lean tool surface.
 
-    The surface is chosen by the connection's `?mode=` query parameter
-    (`lean` → only LEAN_TOOL_NAMES, `full` → everything), falling back to the
-    LEAN_TOOLS setting when no parameter is given. The MCP SDK attaches the
-    Starlette request to each JSON-RPC message, so the query parameter is readable
-    here for streamable-HTTP connections; stdio connections use the default.
+    Chosen by the MCP URL's `?mode=` query parameter (`lean` → only
+    LEAN_TOOL_NAMES, `full` → everything), falling back to the LEAN_TOOLS
+    setting when no parameter is given. The SDK attaches the Starlette request to
+    every message on HTTP (both the session-based and the stateless 2026-07-28
+    exchange); stdio has none and uses the default.
     """
-
-    def _connection_is_lean(self) -> bool:
-        try:
-            request = self._mcp_server.request_context.request
-            mode = request.query_params.get("mode")
-        except Exception:
-            mode = None
-        if mode:
-            return mode.strip().lower() == "lean"
-        return settings.LEAN_TOOLS
-
-    async def list_tools(self):
-        tools = await super().list_tools()
-        if self._connection_is_lean():
-            tools = [t for t in tools if t.name in LEAN_TOOL_NAMES]
-        return tools
+    try:
+        mode = ctx.request.query_params.get("mode")
+    except Exception:
+        mode = None
+    if mode:
+        return mode.strip().lower() == "lean"
+    return settings.LEAN_TOOLS
 
 
-# Create MCP server instance with transport security
-mcp = ModeFastMCP(
+async def _lean_surface(ctx, call_next):
+    """Server middleware: filter `tools/list` down to the lean surface on request."""
+    result = await call_next(ctx)
+    if ctx.method == "tools/list" and _request_is_lean(ctx) and isinstance(result, dict):
+        result = dict(result)
+        result["tools"] = [t for t in result.get("tools", []) if t.get("name") in LEAN_TOOL_NAMES]
+    return result
+
+
+# Freshness hints for the 2026-07-28 revision (ttlMs / cacheScope); earlier
+# revisions ignore them. The tool list only changes with a server release. The
+# schema digest follows DDL, so it goes stale sooner, and it is "private": it is
+# database metadata read under a SQL login, not to be shared between callers.
+_CACHE_HINTS = {
+    "tools/list": CacheHint(ttl_ms=3_600_000, scope="public"),
+    "resources/list": CacheHint(ttl_ms=3_600_000, scope="public"),
+    "resources/read": CacheHint(ttl_ms=300_000, scope="private"),
+}
+
+mcp = MCPServer(
     "mssql-mcp",
     instructions=_INSTRUCTIONS,
-    transport_security=_get_transport_security(),
+    version=__version__,
+    middleware=[_lean_surface],
+    cache_hints=_CACHE_HINTS,
 )
 
 
@@ -229,8 +259,6 @@ async def execute_sql(
     client_id = "unknown"  # Could be extracted from request context in production
     tool_name = "execute_sql"
 
-    start_time = time.time()
-
     # Validate policy
     is_allowed, reason = validate_with_audit(sql, client_id=client_id, tool_name=tool_name)
     if not is_allowed:
@@ -268,7 +296,6 @@ async def execute_sql(
             # metadata inside it — no trailing summary line, so it parses cleanly.
             if format.lower() == "json":
                 import json as _json
-                from .utils import rows_to_dicts
                 envelope = {
                     "columns": res.columns,
                     "row_count": len(res.rows),
@@ -284,7 +311,6 @@ async def execute_sql(
             # Human-readable formats: render, then append a summary line that
             # flags truncation explicitly so it is never silent.
             if format.lower() == "csv":
-                from .utils import format_csv
                 result = format_csv(res.columns, res.rows)
             else:  # table (default)
                 result = format_table(res.columns, res.rows)
@@ -396,7 +422,6 @@ async def list_tables(schema: Optional[str] = None, limit: int = 200, database: 
         try:
             if schema:
                 # Validate schema name to prevent injection
-                from .utils import escape_sql_string
                 schema_filter = f"AND s.name = {escape_sql_string(schema)}"
             else:
                 schema_filter = ""
@@ -447,7 +472,6 @@ async def schema_discovery(schema: Optional[str] = None, database: Optional[str]
     with MetricsContext(tool_name) as metrics:
         try:
             if schema:
-                from .utils import escape_sql_string
                 schema_filter = f"WHERE s.name = {escape_sql_string(schema)}"
             else:
                 schema_filter = ""
@@ -481,7 +505,6 @@ async def schema_discovery(schema: Optional[str] = None, database: Optional[str]
                 return "No schema information found."
 
             # Convert to JSON structure
-            from .utils import format_json
             result = format_json(res.columns, res.rows)
             return result
 
@@ -506,7 +529,6 @@ async def describe_table(table: str, database: Optional[str] = None, ctx: Option
         JSON-formatted column metadata, or a not-found message.
     """
     tool_name = "describe_table"
-    from .utils import escape_sql_string, format_json
 
     # Split optional schema qualifier ('schema.table').
     if "." in table:
@@ -585,7 +607,6 @@ async def get_database_info(ctx: Optional[Context] = None) -> str:
                 info = await fetch_database_info()
             metrics.set_rows(1)
 
-            from .utils import format_json
             # Convert dict to JSON-like format
             result = format_json(
                 list(info.keys()),
@@ -664,7 +685,6 @@ async def get_relationships(
         JSON list of relationships, or a message if none are found.
     """
     tool_name = "get_relationships"
-    from .utils import escape_sql_string, format_json
 
     with MetricsContext(tool_name) as metrics:
         try:
@@ -712,7 +732,6 @@ async def get_relationships(
 
 def _qualified_name(table: str) -> Optional[str]:
     """Turn 'db.schema.table' / 'schema.table' / 'table' into a safely bracketed name."""
-    from .utils import escape_sql_identifier
     parts = [p.strip() for p in table.split(".")]
     if not table.strip() or len(parts) > 3 or any(not p for p in parts):
         return None
@@ -733,7 +752,6 @@ async def sample_table(table: str, limit: int = 5, ctx: Optional[Context] = None
         JSON rows, or a message if the table is empty.
     """
     tool_name = "sample_table"
-    from .utils import format_json
 
     if limit < 1:
         return "ERROR: limit must be >= 1"
@@ -773,7 +791,6 @@ async def distinct_values(table: str, column: str, limit: int = 20, ctx: Optiona
         JSON list of {value, count}, most frequent first.
     """
     tool_name = "distinct_values"
-    from .utils import escape_sql_identifier, format_json
 
     if limit < 1:
         return "ERROR: limit must be >= 1"
@@ -817,7 +834,6 @@ async def list_databases(ctx: Optional[Context] = None) -> str:
         JSON list of {name, database_id, state} for accessible databases.
     """
     tool_name = "list_databases"
-    from .utils import format_json
 
     with MetricsContext(tool_name) as metrics:
         try:

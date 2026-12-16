@@ -206,6 +206,25 @@ The server also sends `instructions` to clients on connect, guiding agents to
 discover (`list_databases` → `describe_table` / `get_relationships` / `sample_table`
 / `distinct_values`) before querying.
 
+### MCP protocol versions
+The server is built on the MCP Python SDK 2.x and serves **every protocol
+revision on the same `/mcp` URL**; each client's own request decides which one
+it speaks, so there is nothing to configure and no separate endpoint per version:
+
+| Client | Protocol | How it talks |
+|---|---|---|
+| Current clients (SDK 2.x, mode `auto`) | `2026-07-28` | Stateless: every request is a self-contained POST carrying its version, no `initialize`, no session |
+| Older clients (SDK 1.x and others) | `2025-11-25` and earlier | `initialize` handshake, then an `Mcp-Session-Id` session |
+
+Both get the same tools, the same `?mode=lean` / `?mode=full` surface and the
+same per-request credential headers. On `2026-07-28` results also carry caching
+hints: the tool and resource lists are fresh for an hour (`cacheScope: public`),
+the `schema://digest` for five minutes (`private`: database metadata is not
+shared between callers). The stdio transport works with both kinds of client as well.
+
+Upgrading from an earlier version of this server changes nothing for existing
+clients: the advertised tools and their schemas are identical.
+
 ## Security Features
 ✅ **Read-Only by Default**
 - Only SELECT queries allowed unless explicitly enabled
@@ -347,8 +366,10 @@ hostname, set `ALLOWED_HOST` to that host (without port):
 ```bash
 ALLOWED_HOST=mcp.example.com python -m mssql_mcp.cli --transport http --bind 0.0.0.0:8080
 ```
-This adds the host to both the allowed hosts and the CORS origins list; local
-access keeps working.
+This adds the host (with or without a port) to the allowed hosts, and both its
+`http://` and `https://` forms to the allowed browser origins, so a TLS proxy in
+front works too. Local access keeps working. A request with any other `Origin`
+is refused with `403`; MCP clients that send no `Origin` are unaffected.
 
 ### Run Multiple Instances
 ```bash

@@ -1,7 +1,7 @@
 # MSSQL MCP Server - Python Dependencies
 
-# Core MCP  (pin below 2.0: mcp 2.0 removed mcp.server.fastmcp, which this server uses)
-mcp>=1.28,<2
+# Core MCP  (2.x: MCPServer API; serves protocol 2026-07-28 and the session-based revisions)
+mcp>=2.3,<3
 
 # Database
 pyodbc>=4.0.35

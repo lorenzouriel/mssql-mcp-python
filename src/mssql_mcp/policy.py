@@ -8,7 +8,7 @@ row limits, rate limiting, and audit logging.
 import re
 import hashlib
 import logging
-from typing import Tuple, Optional, List
+from typing import Tuple, Optional
 from enum import Enum
 
 from .config import settings
